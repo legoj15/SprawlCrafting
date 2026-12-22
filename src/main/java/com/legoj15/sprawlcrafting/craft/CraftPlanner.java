@@ -182,6 +182,7 @@ public final class CraftPlanner {
      */
     public static void invalidateProducerIndex(RecipeManager recipes) {
         ProducerIndex.CACHE.remove(recipes);
+        BATCHES.remove(recipes);
     }
 
     /**
@@ -204,6 +205,30 @@ public final class CraftPlanner {
                             new java.util.EnumMap<>(GridContext.class)));
             return byGrid.computeIfAbsent(grid, g -> indexCraftingRecipes(recipes, registries, g));
         }
+    }
+
+    // Values contain no manager, holder, player or mutable ItemStack. Like ProducerIndex,
+    // a reload replaces the weak key. Keep producer ordering identical to interactive plans.
+    private static final Map<RecipeManager, Map<GridContext, RecipeBatch<ResourceLocation, Item>>> BATCHES =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    static java.util.concurrent.Callable<RecipeBatch.Output<ResourceLocation>> prepareBatch(
+            RecipeManager recipes, RegistryAccess registries, Inventory inventory, GridContext grid,
+            Map<Item, Long> station, Map<Item, Long> protectedStation, boolean includeProtected) {
+        var byGrid = BATCHES.computeIfAbsent(recipes, r -> new java.util.EnumMap<>(GridContext.class));
+        var batch = byGrid.computeIfAbsent(grid, g -> new RecipeBatch<>(
+                ProducerIndex.forGrid(recipes, registries, g).values().stream().flatMap(List::stream).toList(),
+                CraftPlanner::craftingRemainder, MAX_DEPTH, MAX_ATTEMPTS));
+        var plain = snapshotInventory(inventory, station, Map.of(), false);
+        var combined = includeProtected ? snapshotInventory(inventory, station, protectedStation, true) : null;
+        return () -> {
+            long start = System.nanoTime();
+            var out = batch.classify(plain, combined);
+            com.legoj15.sprawlcrafting.Constants.LOG.debug(
+                    "Recipe classification took {} ms, {} candidates, {} solves, {} over budget",
+                    (System.nanoTime() - start) / 1_000_000, out.candidates(), out.solves(), out.exhausted());
+            return out;
+        };
     }
 
     public static final class Session {

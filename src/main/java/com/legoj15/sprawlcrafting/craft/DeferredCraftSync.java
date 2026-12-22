@@ -22,6 +22,9 @@ import net.minecraft.server.level.ServerPlayer;
  */
 public final class DeferredCraftSync {
 
+    private static final LatestTasks<UUID, RecipeBatch.Output<net.minecraft.resources.ResourceLocation>> TASKS =
+            new LatestTasks<>();
+
     private DeferredCraftSync() {
     }
 
@@ -37,8 +40,8 @@ public final class DeferredCraftSync {
      */
     private static final Map<UUID, Long> LAST_SYNC = new ConcurrentHashMap<>();
 
-    /** Server tick of each player's last actual push, for the {@link #SYNC_THROTTLE_TICKS} coalesce. */
-    private static final Map<UUID, Integer> LAST_SYNC_TICK = new ConcurrentHashMap<>();
+    /** Server tick of each player's last submission, for the {@link #SYNC_THROTTLE_TICKS} coalesce. */
+    private static final Map<UUID, Integer> LAST_REQUEST_TICK = new ConcurrentHashMap<>();
 
     /**
      * Coalesce window: at most one deferred-set reclassify+push per player per this many ticks, so a
@@ -75,8 +78,9 @@ public final class DeferredCraftSync {
         net.minecraft.world.inventory.AbstractContainerMenu menu = player.containerMenu;
         CraftingGrids.Grid openGrid = CraftingGrids.find(menu);
         if (openGrid == null) {
+            TASKS.cancel(player.getUUID());
             LAST_SYNC.remove(player.getUUID());
-            LAST_SYNC_TICK.remove(player.getUUID());
+            LAST_REQUEST_TICK.remove(player.getUUID());
             return; // a non-crafting container (or nothing) — nothing to classify
         }
         // Only classify/push while the client actually has a crafting screen open (reported via
@@ -87,6 +91,7 @@ public final class DeferredCraftSync {
         // correctly only after the open round-trip (a brief red->yellow on the first frames after
         // opening). Don't touch LAST_SYNC here, so reopening re-pushes only if the inventory changed.
         if (ClientCraftingView.open(player) == null) {
+            TASKS.cancel(player.getUUID());
             return;
         }
         // The open station's storage (issue #2, the AE2 terminal; #33, a Sophisticated screen with its
@@ -119,74 +124,55 @@ public final class DeferredCraftSync {
         key = (key ^ gridSignature(openGrid)) * 1099511628211L;
         key = (key ^ stationCounts.hashCode()) * 1099511628211L;
         key = (key ^ stationProtected.hashCode()) * 1099511628211L;
-        Long prev = LAST_SYNC.get(player.getUUID());
-        if (prev != null && prev == key) {
-            return; // (menu, grid, inventory + open-grid contents, station storage, recipes) unchanged since the last push
-        }
-        // Coalesce bursts (see SYNC_THROTTLE_TICKS). The key still differs from prev, so a change
-        // deferred here re-fires on a later tick once the window passes — never dropped.
-        // Clock = the SERVER tick (monotonic for the server's lifetime, the scope of LAST_SYNC_TICK's
-        // UUID keys). NOT player.tickCount: that is per-entity and resets to 0 on death/respawn while
-        // the UUID-keyed entry survives, which would wedge the sync for minutes (the respawned entity's
-        // small tickCount minus the dead one's large value is negative, always < the window). The
-        // now >= lastTick guard makes any backwards clock (e.g. int overflow after years of uptime)
-        // self-heal by pushing immediately instead of stalling.
-        int now = player.level().getServer().getTickCount();
-        Integer lastTick = LAST_SYNC_TICK.get(player.getUUID());
-        if (lastTick != null && now >= lastTick && now - lastTick < SYNC_THROTTLE_TICKS) {
+        UUID id = player.getUUID();
+        boolean pending = TASKS.matches(id, key); // discard even when reverting to the last sent state
+        Long prev = LAST_SYNC.get(id);
+        if (prev != null && prev == key) return;
+        if (!Services.PLATFORM.canReceive(player, DeferredCraftableSyncPayload.TYPE.id())) {
+            TASKS.cancel(id);
             return;
         }
-        if (!Services.PLATFORM.canReceive(player, DeferredCraftableSyncPayload.TYPE.id())) {
-            return; // vanilla/modless client — record nothing, so we retry if it can ever receive
+        boolean supportsProtected = Services.PLATFORM.canReceive(player,
+                com.legoj15.sprawlcrafting.network.ProtectedCraftableSyncPayload.TYPE.id());
+        if (!pending) {
+            int now = player.level().getServer().getTickCount();
+            Integer last = LAST_REQUEST_TICK.get(id);
+            if (last != null && now >= last && now - last < SYNC_THROTTLE_TICKS) return;
+            boolean includeProtected = supportsProtected &&
+                    (CraftPlanner.hasProtected(player.getInventory()) || !stationProtected.isEmpty());
+            TASKS.submit(id, key, CraftPlanner.prepareBatch(recipes, player.registryAccess(),
+                    player.getInventory(), grid, stationCounts, stationProtected, includeProtected));
+            LAST_REQUEST_TICK.put(id, now);
+            return;
         }
-        CraftPlanner.Session session = CraftPlanner.session(recipes, player.registryAccess(),
-                player.getInventory(), grid, stationCounts);
-        java.util.Set<Integer> displayIds = new java.util.HashSet<>();
-        java.util.Set<net.minecraft.resources.ResourceLocation> recipeIds = new java.util.HashSet<>();
-        for (net.minecraft.world.item.crafting.RecipeHolder<net.minecraft.world.item.crafting.CraftingRecipe> holder
-                : RecipeIds.craftingRecipes(recipes)) {
-            if (session.classify(holder) == CraftPlanner.Craftability.DEFERRED) {
-                recipeIds.add(holder.id().identifier());
-                recipes.listDisplaysForRecipe(holder.id(), entry -> displayIds.add(entry.id().index()));
-            }
+        RecipeBatch.Output<net.minecraft.resources.ResourceLocation> result;
+        try {
+            result = TASKS.poll(id, key);
+        } catch (java.util.concurrent.ExecutionException e) {
+            com.legoj15.sprawlcrafting.Constants.LOG.error("Recipe classification failed", e.getCause());
+            return;
+        }
+        if (result == null) return;
+        // Display ids and packets belong to the server thread. Empty packets clear stale entries.
+        java.util.Set<Integer> displays = new java.util.HashSet<>();
+        for (var recipe : result.deferred()) {
+            recipes.listDisplaysForRecipe(net.minecraft.resources.ResourceKey.create(
+                    net.minecraft.core.registries.Registries.RECIPE, recipe), entry -> displays.add(entry.id().index()));
         }
         Services.PLATFORM.sendToPlayer(player,
-                new DeferredCraftableSyncPayload(grid.ordinal(), displayIds, recipeIds));
-        // The protected tier (#40), right after the deferred set: recipes the plain pool cannot make
-        // but the protected tier can — the player's stacks (#40) or the open station's (#49). An
-        // empty set clears stale yellows just as well (the last enchanted copy was used up), so this
-        // goes to every client that can receive it; the second, protected-counting session is built
-        // only while either side holds any. Only plain-UNSOLVABLE recipes enter (a plain-DEFERRED one
-        // is already yellow and confirms with the plain packet); the client treats members as deferred
-        // and confirms them with the protected start.
-        if (Services.PLATFORM.canReceive(player,
-                com.legoj15.sprawlcrafting.network.ProtectedCraftableSyncPayload.TYPE.id())) {
-            java.util.Set<Integer> protectedDisplayIds = new java.util.HashSet<>();
-            java.util.Set<net.minecraft.resources.ResourceLocation> protectedRecipeIds = new java.util.HashSet<>();
-            CraftPlanner.Session withProtected = CraftPlanner.hasProtected(player.getInventory())
-                    || !stationProtected.isEmpty()
-                    ? CraftPlanner.session(recipes, player.registryAccess(), player.getInventory(), grid,
-                            stationCounts, stationProtected, true)
-                    : null;
-            if (withProtected != null) {
-                for (net.minecraft.world.item.crafting.RecipeHolder<net.minecraft.world.item.crafting.CraftingRecipe> holder
-                        : RecipeIds.craftingRecipes(recipes)) {
-                    if (session.classify(holder) == CraftPlanner.Craftability.UNSOLVABLE
-                            && withProtected.classify(holder) != CraftPlanner.Craftability.UNSOLVABLE) {
-                        protectedRecipeIds.add(holder.id().identifier());
-                        recipes.listDisplaysForRecipe(holder.id(), entry -> protectedDisplayIds.add(entry.id().index()));
-                    }
-                }
+                new DeferredCraftableSyncPayload(grid.ordinal(), displays, result.deferred()));
+        if (supportsProtected) {
+            java.util.Set<Integer> protectedDisplays = new java.util.HashSet<>();
+            for (var recipe : result.protectedOnly()) {
+                recipes.listDisplaysForRecipe(net.minecraft.resources.ResourceKey.create(
+                        net.minecraft.core.registries.Registries.RECIPE, recipe),
+                        entry -> protectedDisplays.add(entry.id().index()));
             }
             Services.PLATFORM.sendToPlayer(player,
                     new com.legoj15.sprawlcrafting.network.ProtectedCraftableSyncPayload(
-                            grid.ordinal(), protectedDisplayIds, protectedRecipeIds));
+                            grid.ordinal(), protectedDisplays, result.protectedOnly()));
         }
-        // Record only after a successful push, so a tick that was throttled or that the client could
-        // not receive doesn't poison the debounce (it would otherwise mark this state "synced" without
-        // the client ever getting it).
-        LAST_SYNC.put(player.getUUID(), key);
-        LAST_SYNC_TICK.put(player.getUUID(), now);*/
+        LAST_SYNC.put(id, key);*/
         //?}
     }
 
@@ -251,8 +237,9 @@ public final class DeferredCraftSync {
 
     /** Forget a player's debounce state (disconnect). No-op on 1.21.1. */
     public static void clear(UUID playerId) {
+        TASKS.cancel(playerId);
         LAST_SYNC.remove(playerId);
-        LAST_SYNC_TICK.remove(playerId);
+        LAST_REQUEST_TICK.remove(playerId);
         STATION_SCANS.remove(playerId);
     }
 
@@ -262,8 +249,9 @@ public final class DeferredCraftSync {
      * across worlds on the integrated server. No-op on 1.21.1 (the map is always empty there).
      */
     public static void clearAll() {
+        TASKS.clear();
         LAST_SYNC.clear();
-        LAST_SYNC_TICK.clear();
+        LAST_REQUEST_TICK.clear();
         STATION_SCANS.clear();
     }
 
