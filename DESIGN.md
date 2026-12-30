@@ -612,6 +612,11 @@ compression mods saturate at `Long.MAX_VALUE`. Counts are therefore `long` from 
   16-color bed cycle with all dyes stocked but no wool/planks, or hostile datapacks) abort
   with a "too complex" message, or an "approximate" gather list, when the budget runs out
   rather than hanging the server thread.
+- **Reachability before search.** `Session.classify` runs for every unlocked recipe after each
+  inventory change, and an unmakeable recipe is the solver's most expensive answer. `Reachable`
+  first floods the producer graph from the stock, ignoring quantities and granting remainders for
+  free, so it over-approximates what can be made: a recipe with a slot none of those items fit is
+  UNSOLVABLE without a search. `plan` and `shortfall` do not use it, their failures name what is missing.
 - **Quantity is not complexity (#43).** A step holds at most `Integer.MAX_VALUE` crafts, so a
   deep compression chain needs one visit per int-sized batch, and a large stock that runs short
   costs more still (each level chases the leftovers). Both used to end in "too complex". Worse,

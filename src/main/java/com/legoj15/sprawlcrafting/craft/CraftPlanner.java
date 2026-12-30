@@ -182,6 +182,7 @@ public final class CraftPlanner {
      */
     public static void invalidateProducerIndex(RecipeManager recipes) {
         ProducerIndex.CACHE.remove(recipes);
+        ProducerIndex.REACHABILITY.remove(recipes);
     }
 
     /**
@@ -203,6 +204,17 @@ public final class CraftPlanner {
                     CACHE.computeIfAbsent(recipes, r -> java.util.Collections.synchronizedMap(
                             new java.util.EnumMap<>(GridContext.class)));
             return byGrid.computeIfAbsent(grid, g -> indexCraftingRecipes(recipes, registries, g));
+        }
+
+        private static final Map<RecipeManager, Map<GridContext, Reachable.Index<Item>>> REACHABILITY =
+                java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+        /** The same recipes indexed by ingredient, for {@link Reachable}; same lifetime as {@link #forGrid}. */
+        static Reachable.Index<Item> reachabilityForGrid(RecipeManager recipes, GridContext grid,
+                                                         Map<Item, List<McRecipe>> producers) {
+            return REACHABILITY.computeIfAbsent(recipes, r -> java.util.Collections.synchronizedMap(
+                            new java.util.EnumMap<>(GridContext.class)))
+                    .computeIfAbsent(grid, g -> Reachable.index(producers));
         }
     }
 
@@ -232,6 +244,8 @@ public final class CraftPlanner {
         }
 
         private final Map<ResourceLocation, Craftability> classifyCache = new HashMap<>();
+        /** Built on the first {@link #classify}; plan-only sessions never need it. */
+        private Reachable<Item> reachable;
 
         /** Cheap repeated query for the recipe book: can this be crafted from raws right now? */
         public boolean isSolvable(RecipeHolder<?> targetHolder) {
@@ -244,9 +258,20 @@ public final class CraftPlanner {
          * the yellow deferred-craft offer (DEFERRED), or their red error (UNSOLVABLE). A plan
          * with a single step is direct — its one step is the target with all ingredients in
          * stock; any intermediate steps mean deferral.
+         *
+         * <p>The recipe book classifies every unlocked recipe after each inventory change, and proving a
+         * recipe unsolvable is the solver's worst case (it can spend the whole {@link #MAX_ATTEMPTS}), so
+         * recipes the inventory cannot reach at all are answered by {@link Reachable} instead.
          */
         public Craftability classify(RecipeHolder<?> targetHolder) {
             return classifyCache.computeIfAbsent(RecipeIds.id(targetHolder), id -> {
+                if (reachable == null) {
+                    reachable = ProducerIndex.reachabilityForGrid(recipes, grid, producers)
+                            .from(inventory, CraftPlanner::craftingRemainder);
+                }
+                if (reachable.rulesOut(id)) {
+                    return Craftability.UNSOLVABLE;
+                }
                 if (!(plan(targetHolder) instanceof PlanOutcome.Planned planned)) {
                     return Craftability.UNSOLVABLE;
                 }
